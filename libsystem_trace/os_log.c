@@ -29,6 +29,12 @@
 #include "libtrace_assert.h"
 #include <asl.h>
 #include <os/log.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
 #import <os/object_private.h>
 
 #ifdef os_log_create
@@ -74,7 +80,49 @@ bool os_log_type_enabled(os_log_t log, os_log_type_t type) {
 __XNU_PRIVATE_EXTERN
 char *os_log_decode_buffer(const char *formatString, uint8_t *buffer, uint32_t bufferSize);
 __XNU_PRIVATE_EXTERN
+char *os_log_decode_buffer_privacy(const char *formatString, uint8_t *buffer, uint32_t bufferSize, bool showPrivate);
+__XNU_PRIVATE_EXTERN
 const char *os_log_buffer_to_hex_string(const uint8_t *buffer, uint32_t buffer_size);
+
+// Opt-in stderr sink. Darling has no logd, and the ASL path in _os_log_impl drops messages when no syslogd runs, so
+// without this a client's own os_log text is invisible. DARLING_OSLOG_STDERR=1 writes one line per message to
+// stderr; private values (dynamic %s, %@, %{private}) stay "<private>" as on macOS. DARLING_OSLOG_PRIVATE=1 in
+// addition prints them: for local learning only, never for logs that leave the machine.
+// Every level is printed: os_log_type_enabled() is always true here and debug/info are not filtered.
+static int sink_mode(void) {
+	static int mode;
+	static dispatch_once_t token;
+	dispatch_once(&token, ^{
+		const char *on = getenv("DARLING_OSLOG_STDERR");
+		const char *priv = getenv("DARLING_OSLOG_PRIVATE");
+		if (on != NULL && strcmp(on, "1") == 0) mode = (priv != NULL && strcmp(priv, "1") == 0) ? 2 : 1;
+	});
+	return mode;
+}
+
+extern uint64_t __thread_selfid(void);
+
+static void sink_write(os_log_t log, os_log_type_t type, const char *text) {
+	static const char *names[] = {"Default", "Info", "Debug"};
+	const char *level = type == OS_LOG_TYPE_ERROR ? "Error" : type == OS_LOG_TYPE_FAULT ? "Fault" : names[type <= OS_LOG_TYPE_DEBUG ? type : 0];
+	struct timeval tv;
+	struct tm tm;
+	char stamp[32] = "";
+	uint64_t tid = 0;
+	gettimeofday(&tv, NULL);
+	time_t secs = tv.tv_sec;
+	if (localtime_r(&secs, &tm) != NULL) strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
+	tid = __thread_selfid();
+	char *line = NULL;
+	int n = asprintf(&line, "%s.%03d %s[%d:%llx] %s [%s:%s] %s\n", stamp, (int)(tv.tv_usec / 1000), getprogname(), (int)getpid(),
+		(unsigned long long)tid, level, log->subsystem[0] ? log->subsystem : "(default)", log->category[0] ? log->category : "(default)", text);
+	if (n > 0) {
+		// one write() per message keeps lines from different threads whole
+		ssize_t ignored = write(STDERR_FILENO, line, (size_t)n);
+		(void)ignored;
+	}
+	free(line);
+}
 
 void
 _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size) {
@@ -120,7 +168,9 @@ _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, ui
 			libtrace_assert(false, "Invalid os_log_type_t not caught by precondition");
 	}
 
-	char *decodedBuffer = os_log_decode_buffer(format, buf, size);
+	int sink = sink_mode();
+	char *decodedBuffer = sink ? os_log_decode_buffer_privacy(format, buf, size, sink == 2) : os_log_decode_buffer(format, buf, size);
+	if (sink) sink_write(log, type, decodedBuffer);
 	asl_log(get_client(), message, level, "%s", decodedBuffer);
 	asl_release(message);
 	free(decodedBuffer);
