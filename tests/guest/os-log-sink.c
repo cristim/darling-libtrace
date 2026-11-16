@@ -4,7 +4,9 @@
 //   off by default; one line per message with level and [subsystem:category]; private values redacted;
 //   shown only with the second variable; the second variable alone, or a value other than 1, does nothing.
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <os/log.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,11 @@ static int failures;
 
 #define CHECK(cond, what) do { if (cond) printf("PASS %s\n", what); else { printf("FAIL %s\n", what); failures++; } } while (0)
 
+static void *thread_main(void *arg) {
+	os_log((os_log_t)arg, "SINK-thread");
+	return NULL;
+}
+
 static int child(void) {
 	os_log_t log = os_log_create("com.example.sinktest", "cat");
 	os_log(log, "SINK-public n=%d pub=%{public}s", 42, "visible-word");
@@ -24,6 +31,16 @@ static int child(void) {
 	os_log_fault(log, "SINK-fault");
 	os_log_info(OS_LOG_DEFAULT, "SINK-default-log");
 	os_log_debug(log, "SINK-debug");
+	// any class object is an object for %@; libobjc is loaded in every guest process, so look the class up at run time
+	void *(*get_class)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+	void *cls = get_class("NSObject");
+	os_log(log, "SINK-obj private=%@ public=%{public}@", cls, cls);
+	os_log(log, "SINK-null=%{public}s", (const char *)NULL);
+	os_log(log, "SINK-nl=%{public}s", "a\nb Fault [x:y] forged\tz\\");
+	pthread_t t;
+	pthread_create(&t, NULL, thread_main, log);
+	pthread_join(t, NULL);
+	os_log(log, "SINK-high=%{public}s", "\xc3\xa9");
 	return 0;
 }
 
@@ -78,6 +95,28 @@ int main(int argc, char **argv) {
 	CHECK(strstr(e, "SINK-private dyn=<private>\n") != NULL, "dynamic string is <private> by default");
 	CHECK(strstr(e, "SINK-private-int n=<private>\n") != NULL, "{private} integer is <private> by default");
 	CHECK(strstr(e, "secret-value") == NULL && strstr(e, "31337") == NULL, "private values do not appear without the second variable");
+	CHECK(strstr(e, "SINK-obj private=<private> public=<NSObject: 0x") != NULL, "%@ object is <private>, %{public}@ prints its description");
+	CHECK(strstr(e, "SINK-null=(null)\n") != NULL, "NULL %s prints (null)");
+	CHECK(strstr(e, "SINK-nl=a\\nb Fault [x:y] forged\\tz\\\\\n") != NULL, "newline, tab and backslash in a value are escaped");
+	CHECK(strstr(e, "SINK-high=\\xc3\\xa9\n") != NULL, "bytes >= 0x80 are escaped");
+	{
+		int lines = 0, forged = 0;
+		for (const char *l = e, *nl; *l && (nl = strchr(l, '\n')) != NULL; l = nl + 1) {
+			const char *tag = strstr(l, "SINK-");
+			if (tag != NULL && tag < nl && strncmp(l, "20", 2) == 0) lines++;
+			if (strncmp(l, "b Fault", 7) == 0 || strncmp(l, " Fault [x:y]", 12) == 0) forged++;
+		}
+		CHECK(lines == 12 && forged == 0, "one line per message, no forged line from a value");
+	}
+	{
+		int pid = 0;
+		unsigned long long tid = 0;
+		const char *b = strstr(e, " os-log-sink[");
+		const char *t = strstr(e, "SINK-thread");
+		while (t != NULL && t > e && *t != '\n') t--;
+		// the thread that logs "SINK-thread" is not the main thread, so its id differs from the process id
+		CHECK(b != NULL && sscanf(b, " os-log-sink[%d:", &pid) == 1 && t != NULL && sscanf(strstr(t, " os-log-sink[") ?: "", " os-log-sink[%*d:%llx]", &tid) == 1 && tid != 0 && tid != (unsigned long long)pid, "a secondary thread logs its own thread id, not the pid");
+	}
 	CHECK(e[0] >= '0' && e[0] <= '9' && e[4] == '-' && strstr(e, " os-log-sink[") != NULL, "line starts with a timestamp then program[pid:tid]");
 
 	e = run(argv[0], "1", "1", &o);
