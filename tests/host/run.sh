@@ -31,3 +31,12 @@ clang -w -g -fsanitize=address -I "$here/inc" -I "$root/include" -c "$root/libsy
 clang -w -g -fsanitize=address -I "$here/inc" -I "$root/include" -c "$here/os-log-pack.c" -o "$tmp/pack-test.o"
 clang -fsanitize=address "$tmp/pack.o" "$tmp/pack-test.o" -o "$tmp/pack-test"
 "$tmp/pack-test"
+
+# Privacy: unpack_buffer.m built with both OS_LOG_PRIVACY defaults, so the wrapper's polarity is observable.
+for priv in 0 1; do
+	clang -w -fsigned-char -x objective-c $objc_runtime -DOS_LOG_PRIVACY=$priv -I "$here/inc" -I "$root/libsystem_trace" -I "$root/libsbuf" \
+		-include "$tmp/os_log_s.h" -c "$tmp/unpack_buffer.m" -o "$tmp/unpack$priv.o"
+	clang -w -include stdbool.h "-DWRAPPER_SHOWS=$((1 - priv))" -c "$here/privacy.c" -o "$tmp/privacy$priv.o"
+	clang "$tmp/unpack$priv.o" "$tmp/sbuf.o" "$tmp/stubs.o" "$tmp/privacy$priv.o" -o "$tmp/privacy$priv"
+	"$tmp/privacy$priv"
+done
