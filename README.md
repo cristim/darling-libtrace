@@ -19,8 +19,8 @@ text without a log store, two environment variables (read once per process) add 
 Caveats: the line is written with one `write(2, ...)`, a single call that stays whole against other threads on a
 file or terminal, and on a pipe only up to `PIPE_BUF`. A short write or `EPIPE` is ignored, and a closed pipe on
 fd 2 raises `SIGPIPE` as for any other write to stderr. A program that reuses fd 2 gets the lines. The timestamp
-uses `localtime_r`, which can take the time zone lock, so do not log from a signal handler or a forked child before
-exec (the ASL path already allocates and is not async-signal-safe).
+uses `localtime_r`, which can take the time zone lock, so the sink is not async-signal-safe: a client that logs from a signal handler or
+a forked child before exec can deadlock (the ASL path already allocates and is not async-signal-safe).
 
 Provenance: the privacy defaults follow Apple's public documentation of the unified logging API ("Generating log
 messages from your code" and the `os_log` format specifier and privacy section: dynamic strings and objects are
