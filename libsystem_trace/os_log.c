@@ -29,6 +29,12 @@
 #include "libtrace_assert.h"
 #include <asl.h>
 #include <os/log.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
 #import <os/object_private.h>
 
 #ifdef os_log_create
@@ -74,7 +80,67 @@ bool os_log_type_enabled(os_log_t log, os_log_type_t type) {
 __XNU_PRIVATE_EXTERN
 char *os_log_decode_buffer(const char *formatString, uint8_t *buffer, uint32_t bufferSize);
 __XNU_PRIVATE_EXTERN
+char *os_log_decode_buffer_privacy(const char *formatString, uint8_t *buffer, uint32_t bufferSize, bool showPrivate);
+__XNU_PRIVATE_EXTERN
 const char *os_log_buffer_to_hex_string(const uint8_t *buffer, uint32_t buffer_size);
+
+// Opt-in stderr sink. Darling has no logd, and the ASL path in _os_log_impl drops messages when no syslogd runs, so
+// without this a client's own os_log text is invisible. DARLING_OSLOG_STDERR=1 writes one line per message to
+// stderr; private values (dynamic %s, %@, %{private}) stay "<private>" as on macOS. DARLING_OSLOG_PRIVATE=1 in
+// addition prints them: for local learning only, never for logs that leave the machine.
+// Every level is printed: os_log_type_enabled() is always true here and debug/info are not filtered.
+// Setuid and setgid processes never honour either variable. See README.md for the write() caveats.
+static int sink_mode(void) {
+	static int mode;
+	static dispatch_once_t token;
+	dispatch_once(&token, ^{
+		if (issetugid()) return;
+		const char *on = getenv("DARLING_OSLOG_STDERR");
+		const char *priv = getenv("DARLING_OSLOG_PRIVATE");
+		if (on != NULL && strcmp(on, "1") == 0) mode = (priv != NULL && strcmp(priv, "1") == 0) ? 2 : 1;
+	});
+	return mode;
+}
+
+extern uint64_t __thread_selfid(void);
+
+// Backslash, control characters and bytes >= 0x80 become \\, \n, \r, \t or \xNN, so a value cannot add lines.
+static char *sink_escape(const char *s) {
+	char *out = malloc(strlen(s) * 4 + 1), *o = out;
+	if (out == NULL) return NULL;
+	for (const unsigned char *c = (const unsigned char *)s; *c; c++) {
+		if (*c == '\\') { *o++ = '\\'; *o++ = '\\'; }
+		else if (*c == '\n') { *o++ = '\\'; *o++ = 'n'; }
+		else if (*c == '\r') { *o++ = '\\'; *o++ = 'r'; }
+		else if (*c == '\t') { *o++ = '\\'; *o++ = 't'; }
+		else if (*c < 0x20 || *c >= 0x7f) o += sprintf(o, "\\x%02x", *c);
+		else *o++ = (char)*c;
+	}
+	*o = '\0';
+	return out;
+}
+
+static void sink_write(const char *subsystem, const char *category, const char *label, const char *text) {
+	struct timeval tv;
+	struct tm tm;
+	char stamp[32] = "";
+	gettimeofday(&tv, NULL);
+	time_t secs = tv.tv_sec;
+	if (localtime_r(&secs, &tm) != NULL) strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
+	char *sub = sink_escape(subsystem), *cat = sink_escape(category), *msg = sink_escape(text);
+	char *line = NULL;
+	int n = (sub && cat && msg) ? asprintf(&line, "%s.%03d %s[%d:%llx] %s [%s:%s] %s\n", stamp, (int)(tv.tv_usec / 1000), getprogname(),
+		(int)getpid(), (unsigned long long)__thread_selfid(), label, sub, cat, msg) : -1;
+	if (n > 0) {
+		// best effort, like a write to stderr by any other code: a short write or EPIPE is ignored
+		ssize_t ignored = write(STDERR_FILENO, line, (size_t)n);
+		(void)ignored;
+	}
+	free(line);
+	free(sub);
+	free(cat);
+	free(msg);
+}
 
 void
 _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size) {
@@ -98,29 +164,44 @@ _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, ui
 	asl_set(message, "HexBuffer", buffer_hex);
 
 	int level;
+	const char *label = "Default";
 	switch (type) {
 		case OS_LOG_TYPE_DEBUG:
 			level = ASL_LEVEL_DEBUG;
+			label = "Debug";
 			break;
 
 		case OS_LOG_TYPE_INFO:
+			level = ASL_LEVEL_INFO;
+			label = "Info";
+			break;
+
 		case OS_LOG_TYPE_DEFAULT:
 			level = ASL_LEVEL_INFO;
 			break;
 
 		case OS_LOG_TYPE_ERROR:
 			level = ASL_LEVEL_ERR;
+			label = "Error";
 			break;
 
 		case OS_LOG_TYPE_FAULT:
 			level = ASL_LEVEL_ALERT;
+			label = "Fault";
 			break;
 
 		default:
 			libtrace_assert(false, "Invalid os_log_type_t not caught by precondition");
 	}
 
+	// ASL always gets the text as before; the sink decodes on its own, so the variables never change what ASL stores.
 	char *decodedBuffer = os_log_decode_buffer(format, buf, size);
+	int sink = sink_mode();
+	if (sink) {
+		char *sinkText = os_log_decode_buffer_privacy(format, buf, size, sink == 2);
+		sink_write(subsystem, category, label, sinkText);
+		free(sinkText);
+	}
 	asl_log(get_client(), message, level, "%s", decodedBuffer);
 	asl_release(message);
 	free(decodedBuffer);

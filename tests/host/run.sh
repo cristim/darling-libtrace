@@ -24,3 +24,19 @@ clang -w -c "$here/null-arguments.c" -o "$tmp/test.o"
 clang "$tmp/unpack.o" "$tmp/sbuf.o" "$tmp/stubs.o" "$tmp/test.o" -o "$tmp/test"
 ulimit -c 0
 "$tmp/test"
+
+# _os_log_pack_size/_os_log_pack_fill against the real os/log_private.h (tests/host/inc/os/log.h stubs the rest).
+# The stub inc dir comes first so its os/log.h wins; log_private.h is found in the real include dir.
+clang -w -g -fsanitize=address -I "$here/inc" -I "$root/include" -c "$root/libsystem_trace/os_log_pack.c" -o "$tmp/pack.o"
+clang -w -g -fsanitize=address -I "$here/inc" -I "$root/include" -c "$here/os-log-pack.c" -o "$tmp/pack-test.o"
+clang -fsanitize=address "$tmp/pack.o" "$tmp/pack-test.o" -o "$tmp/pack-test"
+"$tmp/pack-test"
+
+# Privacy: unpack_buffer.m built with both OS_LOG_PRIVACY defaults, so the wrapper's polarity is observable.
+for priv in 0 1; do
+	clang -w -fsigned-char -x objective-c $objc_runtime -DOS_LOG_PRIVACY=$priv -I "$here/inc" -I "$root/libsystem_trace" -I "$root/libsbuf" \
+		-include "$tmp/os_log_s.h" -c "$tmp/unpack_buffer.m" -o "$tmp/unpack$priv.o"
+	clang -w -include stdbool.h "-DWRAPPER_SHOWS=$((1 - priv))" -c "$here/privacy.c" -o "$tmp/privacy$priv.o"
+	clang "$tmp/unpack$priv.o" "$tmp/sbuf.o" "$tmp/stubs.o" "$tmp/privacy$priv.o" -o "$tmp/privacy$priv"
+	"$tmp/privacy$priv"
+done
