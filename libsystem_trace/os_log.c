@@ -70,11 +70,20 @@ static asl_object_t get_client() {
 	return client;
 };
 
+static int sink_mode(void);
+
+// Debug and info messages are not shown or persisted on macOS by default, and formatting them is expensive, so they
+// are only enabled while the stderr sink is on (DARLING_OSLOG_STDERR=1).
+static bool level_enabled(os_log_type_t type) {
+	if (type == OS_LOG_TYPE_DEBUG || type == OS_LOG_TYPE_INFO) return sink_mode() != 0;
+	return true;
+}
+
 bool os_log_type_enabled(os_log_t log, os_log_type_t type) {
 	if (log == NULL) return false;
 	if (log->magic == OS_LOG_DISABLED_MAGIC) return false;
 
-	return true;
+	return level_enabled(type);
 }
 
 __XNU_PRIVATE_EXTERN
@@ -88,7 +97,7 @@ const char *os_log_buffer_to_hex_string(const uint8_t *buffer, uint32_t buffer_s
 // without this a client's own os_log text is invisible. DARLING_OSLOG_STDERR=1 writes one line per message to
 // stderr; private values (dynamic %s, %@, %{private}) stay "<private>" as on macOS. DARLING_OSLOG_PRIVATE=1 in
 // addition prints them: for local learning only, never for logs that leave the machine.
-// Every level is printed: os_log_type_enabled() is always true here and debug/info are not filtered.
+// With the sink on every level is printed; without it debug and info are dropped (os_log_type_enabled() is false).
 // Setuid and setgid processes never honour either variable. See README.md for the write() caveats.
 static int sink_mode(void) {
 	static int mode;
@@ -148,6 +157,8 @@ _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, ui
 	if (log->magic == OS_LOG_DISABLED_MAGIC) return;
 	libtrace_precondition(log->magic == OS_LOG_DEFAULT_MAGIC || log->magic == OS_LOG_MAGIC, "Invalid os_log_t pointer parameter passed to _os_log_impl()");
 	libtrace_precondition(type >= OS_LOG_TYPE_DEFAULT && type <= OS_LOG_TYPE_FAULT, "Invalid os_log_type_t parameter passed to _os_log_impl()");
+	// Callers that skip os_log_type_enabled() must not pay for formatting a message nobody sees.
+	if (!level_enabled(type)) return;
 
 	aslmsg message = asl_new(ASL_TYPE_MSG);
 	asl_set(message, "os_log(3)", "TRUE");

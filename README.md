@@ -9,7 +9,8 @@ text without a log store, two environment variables (read once per process) add 
 - `DARLING_OSLOG_STDERR=1` writes one line per message to stderr:
   `<date time.ms> <program>[<pid>:<tid>] <Default|Info|Debug|Error|Fault> [<subsystem>:<category>] <text>`.
   Private values (dynamic strings, objects, `%{private}`) print as `<private>`, as on macOS. Every level is
-  printed. The subsystem, category and text are escaped (`\\`, `\n`, `\r`, `\t`, other control characters and
+  printed; without this variable debug and info messages are dropped before any formatting
+  (`os_log_type_enabled` is false for them), as they are not persisted on macOS by default. The subsystem, category and text are escaped (`\\`, `\n`, `\r`, `\t`, other control characters and
   bytes of 0x80 and above as `\xNN`), so a value cannot add a line or forge one.
 - `DARLING_OSLOG_PRIVATE=1`, together with the first, also prints private values. This is for local learning
   only, for example to read a message that is redacted by default; never attach such logs to a report.
