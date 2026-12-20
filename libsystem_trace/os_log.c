@@ -152,7 +152,7 @@ _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, ui
 
 	char *decodedBuffer = os_log_decode_buffer(format, buf, size);
 	if (os_log_stderr_enabled())
-		fprintf(stderr, "os_log[%s/%s] type=%d: %s\n", subsystem, category, (int)type, decodedBuffer ? decodedBuffer : "(undecodable)");
+		{fprintf(stderr, "os_log[%s/%s] type=%d: ", subsystem, category, (int)type); fprintf(stderr, decodedBuffer); fputc(10, stderr);}
 	asl_log(get_client(), message, level, "%s", decodedBuffer);
 	asl_release(message);
 	free(decodedBuffer);
